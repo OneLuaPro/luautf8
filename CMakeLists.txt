@@ -89,23 +89,24 @@ set(INSTALL_TOP_LDIR
 add_library(lua-utf8 SHARED)
 # setup lua include directory
 target_include_directories(lua-utf8 PRIVATE ${LIBLUA_INCLUDEDIR})
+# plattform-independend sources
+target_sources(lua-utf8 PRIVATE lutf8lib.c unidata.h)
 # setup platform-specific sources, compile and linker options
 if(WIN32 AND NOT MinGW)
   # Important definitions for DLL and symbol export
-  add_definitions(-DLUA_BUILD_AS_DLL -DLUA_LIB)
+  target_compile_definitions(lua-utf8 PRIVATE
+    LUA_BUILD_AS_DLL LUA_LIB
+    _WINDLL _WIN32 _CRT_SECURE_NO_WARNINGS
+  )
   # set deviating library output name
   set_target_properties(lua-utf8 PROPERTIES PREFIX "")
   set_target_properties(lua-utf8 PROPERTIES OUTPUT_NAME lua-utf8)
   # Compile options
-  target_compile_definitions(lua-utf8 PRIVATE
-    _WINDLL _WIN32 _CRT_SECURE_NO_WARNINGS)
-  # We silently assume LibreSSL is available with headers and static lib
-  target_link_options(lua-utf8 PRIVATE /LIBPATH:${LIBLUA_LIBDIR} liblua.lib)
+  target_link_directories(lua-utf8 PRIVATE ${LIBLUA_LIBDIR})
+  target_link_libraries(lua-utf8 PRIVATE liblua)
 else()
   message(FATAL_ERROR "Not yet fully implemented.")
 endif()
-# plattform-independend sources
-target_sources(lua-utf8 PRIVATE lutf8lib.c unidata.h)
 # Install
 install(TARGETS lua-utf8 RUNTIME DESTINATION "${INSTALL_TOP_CDIR}")
 
