@@ -1,6 +1,6 @@
 # UTF-8 module for Lua 5.x
 
-This module adds UTF-8 support to Lua. It uses data extracted from the [Unicode Character Database](http://www.unicode.org/reports/tr44/), and is tested on Lua 5.2.3, Lua 5.3.0, Lua 5.4.8 and LuaJIT.
+[![CI](https://github.com/starwing/luautf8/actions/workflows/test.yml/badge.svg?branch=master)](https://github.com/starwing/luautf8/actions/workflows/test.yml)[![Coverage Status](https://coveralls.io/repos/github/starwing/luautf8/badge.svg?branch=master)](https://coveralls.io/github/starwing/luautf8?branch=master)
 
 `parseucd.lua` is a pure Lua script that generates `unidata.h` to support character conversion and category checking. It is compatible with Lua's own string module and passes all string and pattern matching tests in the Lua test suite (http://www.lua.org/tests/5.2/).
 
@@ -35,6 +35,14 @@ Many routines are the same as Lua's string module:
 
 The documentation of these functions can be found in the [Lua manual](https://www.lua.org/manual/5.4/manual.html#6.5). Some routines in the string module don't need Unicode support:
 
+Note: `utf8.len` and `utf8.reverse` also accept an optional trailing `lax`
+boolean (an extension): when true, invalid UTF-8 sequences are processed
+leniently instead of raising an error.
+
+[3]: https://www.lua.org/manual/5.4/manual.html#6.5
+
+
+Some routines in the string module don't need Unicode support:
 - `string.dump`
 - `string.format`
 - `string.rep`
@@ -47,6 +55,10 @@ Some routines are for compatibility with Lua's basic UTF-8 support library:
 - `utf8.codes`
 
 See the Lua manual for usage.
+
+`utf8.codepoint` and `utf8.codes` also accept Lua's optional `lax` boolean
+argument: when true, invalid code points/sequences are returned or skipped
+instead of raising an error.
 
 Some routines are new, providing Unicode-specific functions:
 
@@ -64,6 +76,9 @@ Escapes string `s` to UTF-8 format. Supports several escape formats:
 
 Returns the escaped UTF-8 string.
 
+Malformed escapes raise an error, including a trailing `%`, a missing closing
+`}` for `%{...}`, or a missing digit after `%x`, `%u`, or `%{`.
+
 **Example:**
 ```lua
 local u = utf8.escape
@@ -71,9 +86,15 @@ print(u"%123%u123%{123}%u{123}%xABC%x{ABC}")
 print(u"%%123%?%d%%u")
 ```
 
-### `utf8.charpos(s [[, i], n]) --> position, codepoint`
+### `utf8.charpos(s [, n]) --> position, codepoint`
 
-Converts UTF-8 character position `n` to byte offset `position`. If only `n` is given, returns the byte position where the encoding of the `n`-th character of `s` starts (counting from position 1). If both `i` and `n` are given, returns the byte position where the encoding of the `n`-th character after byte position `i` starts. A negative `n` gets characters before position `i`.
+### `utf8.charpos(s, i, n) --> position, codepoint`
+
+Converts UTF-8 character position `n` to byte offset `position`.
+
+- `utf8.charpos(s)` — returns the position of the first character.
+- `utf8.charpos(s, n)` — returns the byte position where the encoding of the `n`-th character of `s` starts (counting from position 1). A negative `n` counts from the end.
+- `utf8.charpos(s, i, n)` — returns the byte position of the `n`-th character after byte position `i`. A negative `n` gets characters before position `i`.
 
 Also returns the code point at the resulting position.
 

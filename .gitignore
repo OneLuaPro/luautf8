@@ -3,6 +3,9 @@ UCD.*/
 ucd/
 ucd.*/
 *.dll
+*.exp
+*.lib
+*.obj
 *.o
 *.*~
 build64
@@ -15,5 +18,7 @@ luautf8-*.rock
 *.gcov
 *.gcda
 *.gcno
+coverage.info
+lutf8lib.info
 
 test_*.lua

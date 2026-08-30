@@ -1,5 +1,10 @@
 local utf8 = require 'lua-utf8'
 
+local function assert_error(f, msg)
+   local ok, e = pcall(f)
+   assert(not ok and e:match(msg))
+end
+
 print('testing pattern matching')
 
 function f(s, p)
@@ -73,6 +78,12 @@ assert(f('aaab', 'a-') == '')
 assert(f('aaa', '^.-$') == 'aaa')
 assert(f('aabaaabaaabaaaba', 'b.*b') == 'baaabaaabaaab')
 assert(f('aabaaabaaabaaaba', 'b.-b') == 'baaab')
+-- min_expand returns NULL when the minimal repetition cannot match at all
+assert(utf8.find('abbd', 'b-c') == nil)
+assert(utf8.match('abcABC', '%u+') == 'ABC')
+-- error paths in pattern matching
+assert_error(function() utf8.match("abc", "a)") end, "invalid pattern capture")
+assert_error(function() utf8.match("", string.rep("()", 33)) end, "too many captures")
 assert(f('alo xo', '.o$') == 'xo')
 assert(f(' \n isto é assim', '%S%S*') == 'isto')
 assert(f(' \n isto é assim', '%S*$') == 'assim')
@@ -152,6 +163,31 @@ assert(utf8.gsub("abc", "%w+", "%0%1") == "abcabc")
 assert(utf8.gsub('áéí', '$', '\0óú') == 'áéí\0óú')
 assert(utf8.gsub('', '^', 'r') == 'r')
 assert(utf8.gsub('', '$', 'r') == 'r')
+
+-- Lua 5.5 empty-match handling (lastmatch)
+do
+   local function collect_gmatch(s, p)
+      local r = {}
+      for w in utf8.gmatch(s, p) do r[#r + 1] = w end
+      return r
+   end
+   local function assert_gmatch(s, p, expected)
+      local got = collect_gmatch(s, p)
+      assert(#got == #expected, "gmatch count")
+      for i = 1, #expected do
+         assert(got[i] == expected[i], "gmatch item " .. i)
+      end
+   end
+   assert_gmatch("abc", "b?", { "", "b", "" })
+   assert_gmatch("abc", "a*", { "a", "", "" })
+   assert_gmatch("abc", ".*", { "abc" })
+   local r, n = utf8.gsub("abc", "b?", "x")
+   assert(r == "xaxcx" and n == 3)
+   r, n = utf8.gsub("abc", "a*", "x")
+   assert(r == "xbxcx" and n == 3)
+   r, n = utf8.gsub("abc", ".*", "x")
+   assert(r == "x" and n == 1)
+end
 print('+')
 
 assert(utf8.gsub("um (dois) tres (quatro)", "(%(%w+%))", utf8.upper) ==
