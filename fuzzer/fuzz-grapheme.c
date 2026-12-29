@@ -8,67 +8,15 @@
 #include "lualib.h"
 #include "lauxlib.h"
 
+#include "common.h"
+
 #include "unicode/ucnv.h"
 #include "unicode/ubrk.h"
+#include "icu-common.h"
 
 lua_State *L;
-
-/* Adapted from mb_utf8_to_wchar (from the PHP codebase) */
-static bool php_mbstring_check_utf8(unsigned char *in, size_t in_len)
-{
-	unsigned char *p = in, *e = p + in_len;
-
-	while (p < e) {
-		unsigned char c = *p++;
-
-		if (c < 0x80) {
-			/* do nothing */
-		} else if (c >= 0xC2 && c <= 0xDF) { /* 2 byte character */
-			if (p < e) {
-				unsigned char c2 = *p++;
-				if ((c2 & 0xC0) != 0x80) {
-					return false;
-				}
-			} else {
-				return false;
-			}
-		} else if (c >= 0xE0 && c <= 0xEF) { /* 3 byte character */
-			if ((e - p) >= 2) {
-				unsigned char c2 = *p++;
-				unsigned char c3 = *p++;
-				if ((c2 & 0xC0) != 0x80 || (c == 0xE0 && c2 < 0xA0) || (c == 0xED && c2 >= 0xA0)) {
-					return false;
-				} else if ((c3 & 0xC0) != 0x80) {
-					return false;
-				}
-			} else {
-				return false;
-			}
-		} else if (c >= 0xF0 && c <= 0xF4) { /* 4 byte character */
-			if ((e - p) >= 3) {
-				unsigned char c2 = *p++;
-				unsigned char c3 = *p++;
-				unsigned char c4 = *p++;
-				/* If c == 0xF0 and c2 < 0x90, then this is an over-long code unit; it could have
-				 * fit in 3 bytes only. If c == 0xF4 and c2 >= 0x90, then this codepoint is
-				 * greater than U+10FFFF, which is the highest legal codepoint */
-				if ((c2 & 0xC0) != 0x80 || (c == 0xF0 && c2 < 0x90) || (c == 0xF4 && c2 >= 0x90)) {
-					return false;
-				} else if ((c3 & 0xC0) != 0x80) {
-					return false;
-				} else if ((c4 & 0xC0) != 0x80) {
-					return false;
-				}
-			} else {
-				return false;
-			}
-		} else {
-			return false;
-		}
-	}
-
-	return true;
-}
+UConverter *conv;
+UBreakIterator *bi;
 
 /* From PHP codebase */
 const unsigned char mblen_table_utf8[] = {
@@ -103,6 +51,11 @@ const size_t utf16_code_unit_len(const unsigned char *s, size_t byte_len) {
 	return result;
 }
 
+static bool is_cont(uint8_t c)
+{
+	return (c & 0xC0) == 0x80;
+}
+
 /* Adapted from source code for PostgreSQL ICU extension */
 static int32_t icu_to_uchar(UConverter *icu_converter, UChar **buff_uchar, const char *buff, int32_t nbytes)
 {
@@ -127,6 +80,14 @@ static int32_t icu_to_uchar(UConverter *icu_converter, UChar **buff_uchar, const
 
 int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
 {
+	/* The first two bytes give i and j, from -128 to 127 */
+	int i = 1, j = -1;
+	if (Size >= 2) {
+		i = (int8_t)*Data++;
+		j = (int8_t)*Data++;
+		Size -= 2;
+	}
+
 	/*
 	printf("(%zu): ", Size);
 	for (unsigned int i = 0; i < Size; i++)
@@ -134,25 +95,41 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
 	printf("\n");
 	*/
 
-	/* We can only compare with the results from ICU if the entire string was valid UTF-8;
+	/* Resolve i and j as grapheme_indices does. It raises at once if
+	 * they are out of bounds, or if a non-empty range splits a character */
+	int from = i >= 0 ? i : (-i > (int)Size ? 0 : (int)Size + i + 1);
+	int to = j >= 0 ? j : (-j > (int)Size ? 0 : (int)Size + j + 1);
+	bool bad_range = from < 1 || to > (int)Size || (from <= to &&
+		(is_cont(Data[from - 1]) || (to < (int)Size && is_cont(Data[to]))));
+
+	lua_getglobal(L, "utf8");
+	lua_getfield(L, -1, "grapheme_indices");
+	lua_pushlstring(L, (const char*)Data, Size);
+	lua_pushinteger(L, i);
+	lua_pushinteger(L, j);
+	int err = lua_pcall(L, 3, 1, 0);
+	assert(!err == !bad_range);
+
+	/* The clusters cover the n bytes at s */
+	const uint8_t *s = err ? Data : Data + from - 1;
+	int n = err || from > to ? 0 : to - from + 1;
+
+	/* We can only compare with the results from ICU if the range was valid UTF-8;
 	 * ICU needs to convert the entire string to codepoints before operationg on it,
 	 * and it can only do that if it's valid UTF-8 */
-	bool valid_utf8 = php_mbstring_check_utf8((unsigned char*)Data, Size);
+	bool valid_utf8 = php_mbstring_check_utf8((const unsigned char*)s, n);
 
+	bool compare = false; /* whether to compare with ICU */
 	UChar *ubuff = NULL;
 	int32_t usize = 0;
-	UConverter *icu_converter = NULL;
-	UBreakIterator *bi = NULL;
-	uint32_t p = 0;
+	int32_t p = 0;
+	int32_t u = 0; /* UTF-16 offset of byte offset b in the range */
+	int b = s - Data; /* end of the last cluster */
 
-	if (valid_utf8) {
+	if (!err && valid_utf8) {
 		UErrorCode errcode = U_ZERO_ERROR;
-		icu_converter = ucnv_open("utf8", &errcode);
-		if (U_FAILURE(errcode)) {
-			printf("Error from ucnv_open: %s\n", u_errorName(errcode));
-			assert(0);
-		}
-		usize = icu_to_uchar(icu_converter, &ubuff, (const char*)Data, Size);
+		usize = icu_to_uchar(conv, &ubuff, (const char*)s, n);
+		compare = icu_same_unicode();
 		errcode = U_ZERO_ERROR;
 
 		/*
@@ -162,23 +139,15 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
 		printf("\n");
 		*/
 
-		bi = ubrk_open(UBRK_CHARACTER, 0, ubuff, usize, &errcode);
+		ubrk_setText(bi, ubuff, usize, &errcode);
 		if (U_FAILURE(errcode)) {
-			printf("Error from ubrk_open: %s\n", u_errorName(errcode));
+			printf("Error from ubrk_setText: %s\n", u_errorName(errcode));
 			assert(0);
 		}
 		p = ubrk_first(bi);
 	}
 
-	lua_getglobal(L, "utf8");
-	lua_getfield(L, -1, "grapheme_indices");
-	lua_pushlstring(L, (const char*)Data, Size);
-	int err = lua_pcall(L, 1, 1, 0);
-	assert(!err);
-	assert(lua_iscfunction(L, -1));
-	lua_CFunction iterator = lua_tocfunction(L, -1);
-
-	while (true) {
+	while (!err) {
 		lua_pushvalue(L, -1); // duplicate iterator (on top of stack)
 		int err = lua_pcall(L, 0, 2, 0);
 		if (err) {
@@ -188,7 +157,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
 
 		if (lua_isnil(L, -1)) {
 			/* Finished iteration */
-			if (valid_utf8) {
+			assert(b == s - Data + n);
+			if (compare) {
 				p = ubrk_next(bi);
 				assert(p == UBRK_DONE);
 			}
@@ -199,26 +169,23 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
 			int start = lua_tonumber(L, -2);
 			int end = lua_tonumber(L, -1);
 			lua_pop(L, 2);
-			if (valid_utf8) {
-				printf("start = %d, end = %d, p = %d\n", start, end, p);
-				/* start and end are byte offsets, p is a codepoint offset */
-				assert(p == utf16_code_unit_len(Data, start-1));
+			/* Each cluster starts where the last one ended */
+			assert(start == b + 1 && start <= end && end <= s - Data + n);
+			if (compare) {
+				/* start and end are byte offsets, p is a UTF-16 offset */
+				assert(p == u);
 				p = ubrk_next(bi);
-				printf("moved to next boundary, now p = %d\n", p);
-				printf("utf16_code_unit_len(Data, end) = %zu\n", utf16_code_unit_len(Data, end));
+				u += utf16_code_unit_len(Data + b, end - b);
 				assert(p != UBRK_DONE);
-				assert(p == utf16_code_unit_len(Data, end));
+				assert(p == u);
 			}
+			b = end;
 		}
 	}
 
 	lua_settop(L, 0); // clear Lua stack
 
 	free(ubuff);
-	if (icu_converter)
-		ucnv_close(icu_converter);
-	if (bi)
-		ubrk_close(bi);
 
 	return 0;
 }
@@ -231,5 +198,22 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
 	lua_pushstring(L, "lua-utf8");
 	lua_call(L, 1, 1);
 	lua_setglobal(L, "utf8");
+
+	UErrorCode errcode = U_ZERO_ERROR;
+	conv = ucnv_open("utf8", &errcode);
+	if (U_FAILURE(errcode)) {
+		printf("Error from ucnv_open: %s\n", u_errorName(errcode));
+		assert(0);
+	}
+	bi = ubrk_open(UBRK_CHARACTER, 0, NULL, 0, &errcode);
+	if (U_FAILURE(errcode)) {
+		printf("Error from ubrk_open: %s\n", u_errorName(errcode));
+		assert(0);
+	}
+
+	/* Grapheme break rules change between Unicode versions */
+	if (!icu_same_unicode())
+		fprintf(stderr, "ICU does not implement Unicode %d.%d, so it is not compared\n",
+			UNIDATA_VERSION_MAJOR, UNIDATA_VERSION_MINOR);
 	return 0;
 }

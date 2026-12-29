@@ -8,67 +8,15 @@
 #include "lualib.h"
 #include "lauxlib.h"
 
+#include "common.h"
+
 #include "unicode/ucnv.h"
 #include "unicode/unorm2.h"
+#include "icu-common.h"
 
 lua_State *L;
-
-/* Adapted from mb_utf8_to_wchar (from the PHP codebase) */
-static bool php_mbstring_check_utf8(unsigned char *in, size_t in_len)
-{
-	unsigned char *p = in, *e = p + in_len;
-
-	while (p < e) {
-		unsigned char c = *p++;
-
-		if (c < 0x80) {
-			/* do nothing */
-		} else if (c >= 0xC2 && c <= 0xDF) { /* 2 byte character */
-			if (p < e) {
-				unsigned char c2 = *p++;
-				if ((c2 & 0xC0) != 0x80) {
-					return false;
-				}
-			} else {
-				return false;
-			}
-		} else if (c >= 0xE0 && c <= 0xEF) { /* 3 byte character */
-			if ((e - p) >= 2) {
-				unsigned char c2 = *p++;
-				unsigned char c3 = *p++;
-				if ((c2 & 0xC0) != 0x80 || (c == 0xE0 && c2 < 0xA0) || (c == 0xED && c2 >= 0xA0)) {
-					return false;
-				} else if ((c3 & 0xC0) != 0x80) {
-					return false;
-				}
-			} else {
-				return false;
-			}
-		} else if (c >= 0xF0 && c <= 0xF4) { /* 4 byte character */
-			if ((e - p) >= 3) {
-				unsigned char c2 = *p++;
-				unsigned char c3 = *p++;
-				unsigned char c4 = *p++;
-				/* If c == 0xF0 and c2 < 0x90, then this is an over-long code unit; it could have
-				 * fit in 3 bytes only. If c == 0xF4 and c2 >= 0x90, then this codepoint is
-				 * greater than U+10FFFF, which is the highest legal codepoint */
-				if ((c2 & 0xC0) != 0x80 || (c == 0xF0 && c2 < 0x90) || (c == 0xF4 && c2 >= 0x90)) {
-					return false;
-				} else if ((c3 & 0xC0) != 0x80) {
-					return false;
-				} else if ((c4 & 0xC0) != 0x80) {
-					return false;
-				}
-			} else {
-				return false;
-			}
-		} else {
-			return false;
-		}
-	}
-
-	return true;
-}
+UConverter *conv;
+const UNormalizer2 *norm;
 
 /* Adapted from source code for PostgreSQL ICU extension */
 static int32_t icu_to_uchar(UConverter *icu_converter, UChar **buff_uchar, const char *buff, int32_t nbytes)
@@ -120,22 +68,18 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
 
 	/* We can only compare with the results from ICU if the entire string was valid UTF-8;
 	 * ICU won't even allow us to check whether the string is NFC unless it's valid UTF-8 */
-	bool valid_utf8 = php_mbstring_check_utf8((unsigned char*)Data, Size);
+	bool valid_utf8 = php_mbstring_check_utf8((const unsigned char*)Data, Size);
 
+	bool compare = false; /* whether to compare with ICU */
 	UChar *ubuff = NULL;
 	int32_t usize = 0;
-	UConverter *icu_converter = NULL;
 
 	if (valid_utf8) {
-		UErrorCode errcode = U_ZERO_ERROR;
-		icu_converter = ucnv_open("utf8", &errcode);
-		if (U_FAILURE(errcode)) {
-			printf("Error from ucnv_open: %s\n", u_errorName(errcode));
-			assert(0);
-		}
-		usize = icu_to_uchar(icu_converter, &ubuff, (const char*)Data, Size);
+		usize = icu_to_uchar(conv, &ubuff, (const char*)Data, Size);
+		compare = icu_knows_all(ubuff, usize);
 	}
 
+	int was_nfc = 0;
 	lua_getglobal(L, "utf8");
 	lua_getfield(L, -1, "isnfc");
 	lua_pushlstring(L, (const char*)Data, Size);
@@ -144,9 +88,10 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
 	if (err) {
 		/* utf8.isnfc raised an error */
 		assert(!valid_utf8);
+		assert(strstr(lua_tostring(L, -1), "string is not valid UTF-8"));
 	} else {
 		assert(lua_isboolean(L, -1));
-		int was_nfc = lua_toboolean(L, -1);
+		was_nfc = lua_toboolean(L, -1);
 
 		/* If the string was not NFC, we cannot assume that the string is valid UTF-8,
 		 * even if no error was raised... if utf8.isnfc notices that the string is not NFC,
@@ -154,10 +99,8 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
 		 * is valid UTF-8 or not */
 		assert(!was_nfc || valid_utf8);
 
-		if (valid_utf8) {
+		if (compare) {
 			UErrorCode errcode = U_ZERO_ERROR;
-			const UNormalizer2 *norm = unorm2_getNFCInstance(&errcode);
-			assert(!U_FAILURE(errcode));
 			UBool was_actually_nfc = unorm2_isNormalized(norm, ubuff, usize, &errcode);
 			assert(!U_FAILURE(errcode));
 
@@ -175,24 +118,25 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
 	lua_pushlstring(L, (const char*)Data, Size);
 	err = lua_pcall(L, 1, 2, 0);
 
+	/* utf8.normalize_nfc raises on any invalid UTF-8 */
+	assert(!err == valid_utf8);
 	if (err) {
-		/* utf8.nfc_normalize raised an error */
-		assert(!valid_utf8);
+		assert(strstr(lua_tostring(L, -1), "string is not valid UTF-8"));
 	} else {
 		assert(lua_isboolean(L, -1));
 		int was_already_nfc = lua_toboolean(L, -1);
 
 		assert(lua_isstring(L, -2));
-		const char *str = lua_tostring(L, -2);
-		size_t str_len = lua_objlen(L, -2);
+		size_t str_len;
+		const char *str = lua_tolstring(L, -2, &str_len);
 
-		assert(valid_utf8 || !was_already_nfc);
+		/* The second result agrees with utf8.isnfc, and says whether
+		 * the string came back unchanged */
+		bool same = str_len == Size && memcmp(str, Data, Size) == 0;
+		assert(was_already_nfc == was_nfc && was_nfc == same);
 
-		if (valid_utf8) {
+		if (compare) {
 			UErrorCode errcode = U_ZERO_ERROR;
-			const UNormalizer2 *norm = unorm2_getNFCInstance(&errcode);
-			assert(!U_FAILURE(errcode));
-
 			uint32_t dest_size = 3 * usize; /* Maximum size which string could possibly expand to as NFC */
 			UChar *dest = malloc(dest_size * sizeof(UChar));
 
@@ -201,7 +145,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
 
 			/* Convert NFC codepoints to UTF-8 bytes */
 			char *bytes = NULL;
-			uint32_t byte_len = icu_from_uchar(icu_converter, &bytes, dest, dest_len);
+			uint32_t byte_len = icu_from_uchar(conv, &bytes, dest, dest_len);
 
 			/*
 			printf("lua-utf8 (%zu): ", str_len);
@@ -215,7 +159,7 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
 			*/
 
 			assert(byte_len == str_len);
-			assert(strncmp(str, bytes, str_len) == 0);
+			assert(memcmp(str, bytes, str_len) == 0);
 
 			free(dest);
 			free(bytes);
@@ -225,8 +169,6 @@ int LLVMFuzzerTestOneInput(const uint8_t *Data, size_t Size)
 	lua_settop(L, 0); // clear Lua stack
 
 	free(ubuff);
-	if (icu_converter)
-		ucnv_close(icu_converter);
 
 	return 0;
 }
@@ -239,5 +181,14 @@ int LLVMFuzzerInitialize(int *argc, char ***argv)
 	lua_pushstring(L, "lua-utf8");
 	lua_call(L, 1, 1);
 	lua_setglobal(L, "utf8");
+
+	UErrorCode errcode = U_ZERO_ERROR;
+	conv = ucnv_open("utf8", &errcode);
+	if (U_FAILURE(errcode)) {
+		printf("Error from ucnv_open: %s\n", u_errorName(errcode));
+		assert(0);
+	}
+	norm = unorm2_getNFCInstance(&errcode);
+	assert(!U_FAILURE(errcode));
 	return 0;
 }

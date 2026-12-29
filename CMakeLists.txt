@@ -115,4 +115,5 @@ install(TARGETS lua-utf8 RUNTIME DESTINATION "${INSTALL_TOP_CDIR}")
 install(FILES README.html DESTINATION "${INSTALL_DOCDIR}")
 install(FILES
   test.lua test_compat.lua test_pm.lua GraphemeBreakTest.txt NormalizationTest.txt
+  unidata.h # test.lua compares its Unicode version with the two .txt files
   DESTINATION "${INSTALL_DOCDIR}/test")

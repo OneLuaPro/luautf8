@@ -1,17 +1,18 @@
 -- generate useful data from Unicode Character Database.
 -- you should have these files in UCD folder in current path:
---   - UCD\CaseFolding.txt
---   - UCD\DerivedCoreProperties.txt
---   - UCD\DerivedNormalizationProps.txt
---   - UCD\EastAsianWidth.txt
---   - UCD\emoji\emoji-data.txt
---   - UCD\auxiliary\GraphemeBreakProperty.txt
---   - UCD\HangulSyllableType.txt
---   - UCD\IndicSyllabicCategory.txt
---   - UCD\PropList.txt
---   - UCD\UnicodeData.txt
+--   - UCD/CaseFolding.txt
+--   - UCD/DerivedCoreProperties.txt
+--   - UCD/DerivedNormalizationProps.txt
+--   - UCD/EastAsianWidth.txt
+--   - UCD/emoji/emoji-data.txt
+--   - UCD/auxiliary/GraphemeBreakProperty.txt
+--   - UCD/HangulSyllableType.txt
+--   - UCD/IndicSyllabicCategory.txt
+--   - UCD/PropList.txt
+--   - UCD/UnicodeData.txt
 --
---  files can be downloaded at: http://unicode.org/Public/UCD/latest/UCD/
+--  the committed unidata.h is generated from Unicode 17.0.0, whose files
+--  are at https://www.unicode.org/Public/17.0.0/ucd/ (also as UCD.zip)
 
 
 local function parse_UnicodeData()
@@ -37,7 +38,8 @@ local function parse_UnicodeData()
 
     local last_data
 
-    for line in io.lines() do
+    for ln in io.lines() do
+        local line = ln:gsub("\r$", "")
         local scp, name, gc, canon_cls, bidi_class, decomposition, _, _, _, _, _, _, um, lm, tm = line:match(patt)
         assert(scp, line)
         local cp = tonumber(scp, 16)
@@ -54,7 +56,7 @@ local function parse_UnicodeData()
         end
         if last_data and last_data.name:match "First%>$" then
             assert(name:match "Last%>$", line)
-            for i = last_data.cp, cp - 1 do
+            for i = last_data.cp + 1, cp - 1 do
                 ucd[#ucd + 1] = {
                     cp = i,
                     name = name,
@@ -87,23 +89,26 @@ local function parse_UnicodeData()
     return ucd
 end
 
+-- split a "XXXX..YYYY ; Value ; More  # comment" line into its first and last
+-- code points and "Value; More"; nothing for a blank or comment line
+local function parse_line(ln)
+    local line = ln:gsub("#.*$", ""):match "^%s*(.-)[%s;]*$"
+    if line == "" then return end
+    local first, last, value = line:match "^(%x+)%.%.(%x+)%s*;%s*(.-)$"
+    if not first then
+        first, value = line:match "^(%x+)%s*;%s*(.-)$"
+        last = first
+    end
+    assert(first and value ~= "", ln)
+    return tonumber(first, 16), tonumber(last, 16), (value:gsub("%s*;%s*", "; "))
+end
+
 local function parse_EastAsianWidth()
     local wide, ambi = {}, {}
 
     for ln in io.lines() do
-        local line = ln:gsub("%s*%#.*$", "")
-        if line ~= "" then
-            local sfirst, slast, mark
-            sfirst, mark = line:match "^(%x+)%s*%;%s*(%w+)$"
-            if sfirst then
-                slast = sfirst
-            else
-                sfirst, slast, mark = line:match "^(%x+)%.%.(%x+)%s*%;%s*(%w+)$"
-                assert(sfirst, line)
-            end
-
-            local first, last = tonumber(sfirst, 16), tonumber(slast, 16)
-
+        local first, last, mark = parse_line(ln)
+        if first then
             if mark == 'W' or mark == 'F' then
                 for i = first, last do
                     wide[#wide + 1] = i
@@ -116,23 +121,23 @@ local function parse_EastAsianWidth()
         end
     end
 
+    assert(#wide > 0 and #ambi > 0, "no wide or ambiguous code points")
     return wide, ambi
 end
 
 local function parse_CaseFolding()
     local mapping = {}
     for ln in io.lines() do
-        local line = ln:gsub("%s*%#.*$", "")
-        if line ~= "" then
-            local scp, class, smcp = line:match "^%s*(%x+)%s*;%s*(%w+)%s*;%s*(%x+)"
-            assert(scp, line)
+        local cp, _, value = parse_line(ln)
+        if cp then
+            local class, smcp = value:match "^(%w+); (%x+)"
+            assert(class, ln)
             if class == 'C' or class == 'S' then
-                local cp = tonumber(scp, 16)
-                local mcp = tonumber(smcp, 16)
-                mapping[#mapping + 1] = { cp = cp, mapping = mcp }
+                mapping[#mapping + 1] = { cp = cp, mapping = tonumber(smcp, 16) }
             end
         end
     end
+    assert(#mapping > 0, "no case foldings")
     return mapping
 end
 
@@ -148,31 +153,26 @@ local function parse_PropList(f)
     end
 
     for ln in io.lines() do
-        local line = ln:gsub("%s*%#.*$", "")
-        if line ~= "" then
-            local first, last, mark
-            first, mark = line:match "^(%x+)%s*%;%s*([%w%s_;]+)%s*$"
-            if first then
-                last = first
-            else
-                first, last, mark = line:match "^(%x+)%.%.(%x+)%s*%;%s*([%w%s_;]+)%s*$"
-                assert(first, line)
-            end
-
-            first = tonumber(first, 16)
-            last = tonumber(last, 16)
-
-            if f(mark) then
-                for i = first, last do
-                    if not lookup[i] then
-                        lookup[i] = true
-                        ranges[#ranges + 1] = i
-                    end
+        local first, last, mark = parse_line(ln)
+        if first and f(mark) then
+            for i = first, last do
+                if not lookup[i] then
+                    lookup[i] = true
+                    ranges[#ranges + 1] = i
                 end
             end
         end
     end
 
+    if #ranges == 0 then
+        local names = {}
+        if type(arg) == 'table' then
+            for name in pairs(arg) do names[#names + 1] = name end
+        else
+            names[1] = tostring(arg)
+        end
+        error("no code point has " .. table.concat(names, " or "))
+    end
     table.sort(ranges)
     return ranges, lookup
 end
@@ -182,20 +182,8 @@ local function parse_HangulSyllableType()
     local lookup = {}
 
     for ln in io.lines() do
-        local line = ln:gsub("%s*%#.*$", "")
-        if line ~= "" then
-            local first, last, mark
-            first, mark = line:match "^(%x+)%s*%;%s*([%w%s_;]+)%s*$"
-            if first then
-                last = first
-            else
-                first, last, mark = line:match "^(%x+)%.%.(%x+)%s*%;%s*([%w%s_;]+)%s*$"
-                assert(first, line)
-            end
-
-            first = tonumber(first, 16)
-            last = tonumber(last, 16)
-
+        local first, last, mark = parse_line(ln)
+        if first then
             for i = first, last do
                 if not lookup[i] then
                     lookup[i] = true
@@ -205,32 +193,29 @@ local function parse_HangulSyllableType()
         end
     end
 
+    assert(#ranges > 0, "no Hangul syllable types")
     table.sort(ranges, function(a, b) return a.cp < b.cp end)
     return ranges
 end
 
-local function parse_NormalizationProps(prop, ucd)
-    local codepoints = {}
+local function parse_NormalizationProps(prop)
+    local codepoints, values = {}, {}
 
-    for line in io.lines() do
-        local cps, property, tail = line:match "^([%x%.]+)%s*;%s*([%w%_]+)(.*)$"
+    for ln in io.lines() do
+        local first, last, fields = parse_line(ln)
+        local property, value = (fields or ""):match "^([%w_]+);? ?(.*)$"
         if property == prop then
-            local value = tail:match "^%s*;%s*(%w+)"
-            local from = cps:match "^%x+"
-            local to = cps:match "%.%.(%x+)$"
-            if not to then to = from end
-
-            from = tonumber(from, 16)
-            to = tonumber(to, 16)
-
-            for cp = from, to, 1 do
+            for cp = first, last do
+                assert(not values[cp], ("U+%04X has %s twice"):format(cp, prop))
                 codepoints[#codepoints + 1] = cp
+                values[cp] = value
             end
         end
     end
 
+    assert(#codepoints > 0, "no code point has " .. prop)
     table.sort(codepoints)
-    return codepoints
+    return codepoints, values
 end
 
 local function get_ranges(list, func)
@@ -317,29 +302,39 @@ local function diff_ranges(base, sub, force)
 end
 --]]
 
+-- ucd is sorted by code point and has gaps, so cp is at index cp + 1 or below
 local function get_ucd(cp, ucd)
-    local data = ucd[cp + 1]
-    if data.cp > cp then
-        local i = cp
-        while data.cp > cp do
-            data = ucd[i]
-            i = i - 1
-        end
+    local i = math.min(cp + 1, #ucd)
+    while i > 1 and ucd[i].cp > cp do i = i - 1 end
+    assert(ucd[i].cp == cp, ("U+%04X is not in UnicodeData.txt"):format(cp))
+    return ucd[i]
+end
+
+-- lutf8lib.c binary-searches every table, so its rows must be sorted and disjoint
+local function row_checker(name)
+    local prev = -1
+    return function(first, last, step)
+        assert(first > prev and first <= last and (step or 1) >= 1,
+            ("%s_table: row 0x%X..0x%X is unsorted, overlapping or has step 0"):format(name, first, last))
+        prev = last
     end
-    return data
 end
 
 local function write_ranges(name, ranges)
-    io.write("UD_STATIC struct range_table " .. name .. "_table[] = {\n")
+    local check = row_checker(name)
+    io.write("UD_STATIC range_table " .. name .. "_table[] = {\n")
     for _, r in ipairs(ranges) do
+        check(r.first, r.last, r.step)
         io.write(("    { 0x%X, 0x%X, %d },\n"):format(r.first, r.last, r.step or 1))
     end
     io.write "};\n\n"
 end
 
 local function write_convtable(name, conv)
-    io.write("UD_STATIC struct conv_table " .. name .. "_table[] = {\n")
+    local check = row_checker(name)
+    io.write("UD_STATIC conv_table " .. name .. "_table[] = {\n")
     for _, c in ipairs(conv) do
+        check(c.first, c.last, c.step)
         io.write(("    { 0x%X, 0x%X, %d, %d },\n"):format(
             c.first, c.last, c.step or 1, c.offset))
     end
@@ -347,11 +342,14 @@ local function write_convtable(name, conv)
 end
 
 local function write_canon_cls_table(name, ucd)
-    io.write("UD_STATIC struct canon_cls_table " .. name .. "_table[] = {\n")
-    local start, prev = { canon_cls = 0 }, { canon_cls = 0 }
+    local check = row_checker(name)
+    io.write("UD_STATIC type_table " .. name .. "_table[] = {\n")
+    local start, prev = { canon_cls = 0 }, { canon_cls = 0, cp = -1 }
     for _, data in ipairs(ucd) do
-        if data.canon_cls ~= prev.canon_cls then
+        -- a gap (unassigned code points, class 0) also ends a range
+        if data.canon_cls ~= prev.canon_cls or data.cp > prev.cp + 1 then
             if prev.canon_cls ~= 0 then
+                check(start.cp, prev.cp)
                 io.write(("    { 0x%X, 0x%X, %d },\n"):format(start.cp, prev.cp, prev.canon_cls))
             end
             start = data
@@ -359,6 +357,7 @@ local function write_canon_cls_table(name, ucd)
         prev = data
     end
     if prev.canon_cls ~= 0 then
+        check(start.cp, prev.cp)
         io.write(("    { 0x%X, 0x%X, %d },\n"):format(start.cp, prev.cp, prev.canon_cls))
     end
     io.write "};\n\n"
@@ -383,9 +382,11 @@ local function write_combine_table(name, tbl)
         return hash(table.unpack(a.decomposition)) < hash(table.unpack(b.decomposition))
     end)
 
-    io.write("UD_STATIC struct combine_table " .. name .. "_table[] = {\n")
+    local check = row_checker(name)
+    io.write("UD_STATIC combine_table " .. name .. "_table[] = {\n")
     for _, c in ipairs(tbl) do
         local cp1, cp2 = table.unpack(c.decomposition)
+        check(hash(cp1, cp2), hash(cp1, cp2))
         io.write(("    { 0x%X, 0x%X, 0x%X, 0x%X },\n"):format(hash(cp1, cp2), cp1, cp2, c.cp))
     end
     io.write "};\n\n"
@@ -395,8 +396,10 @@ local function write_decompose_table(name, tbl, ucd)
     table.sort(tbl, function(a, b)
         return a.cp < b.cp
     end)
-    io.write("UD_STATIC struct decompose_table " .. name .. "_table[] = {\n")
+    local check = row_checker(name)
+    io.write("UD_STATIC decompose_table " .. name .. "_table[] = {\n")
     for _, c in ipairs(tbl) do
+        check(c.cp, c.cp)
         local cp1, cp2 = table.unpack(c.decomposition)
         local data = get_ucd(cp2, ucd)
         io.write(("    { 0x%X, 0x%X, 0x%X, %d },\n"):format(c.cp, cp1, cp2, data.canon_cls))
@@ -405,15 +408,18 @@ local function write_decompose_table(name, tbl, ucd)
 end
 
 local function write_type_table(name, conv)
-    io.write("UD_STATIC struct type_table " .. name .. "_table[] = {\n")
+    local check = row_checker(name)
+    io.write("UD_STATIC type_table " .. name .. "_table[] = {\n")
     for _, c in ipairs(conv) do
         if c.step and c.step ~= 1 then
             local i = c.first
             while i <= c.last do
+                check(i, i)
                 io.write(("    { 0x%X, 0x%X, %s },\n"):format(i, i, c.offset))
                 i = i + c.step
             end
         else
+            check(c.first, c.last)
             io.write(("    { 0x%X, 0x%X, %s },\n"):format(c.first, c.last, c.offset))
         end
     end
@@ -421,12 +427,31 @@ local function write_type_table(name, conv)
 end
 
 
+-- the Unicode version a UCD file names in its first line, as in
+-- "# PropList-17.0.0.txt", or in a "# Version: 17.0" line near the top
+local function file_version(path)
+    local n = 0
+    for line in io.lines(path) do
+        local v = line:match "^# %S+%-(%d+%.%d+%.%d+)%.txt" or line:match "^# Version: (%d+%.%d+)"
+        n = n + 1
+        if v or n == 20 then return v end
+    end
+end
+
+local ucd_version = assert(file_version "UCD/DerivedCoreProperties.txt", "no version in DerivedCoreProperties.txt")
+
+-- read from path, which must be from the same Unicode version as the others
+local function input(path)
+    local v = file_version(path)
+    assert(not v or (ucd_version .. "."):sub(1, #v + 1) == v .. ".",
+        ("%s is from Unicode %s, not %s"):format(path, tostring(v), ucd_version))
+    io.input(path)
+end
+
 io.output "unidata.h"
 
+io.write("/*\n * unidata.h - generated by parseucd.lua from Unicode " .. ucd_version .. "\n */\n")
 io.write [[
-/*
- * unidata.h - generated by parseucd.lua
- */
 #ifndef unidata_h
 #define unidata_h
 
@@ -439,21 +464,21 @@ typedef unsigned int utfint;
 # define UD_STATIC static
 #endif /* UD_STATIC */
 
-typedef struct range_table {
+typedef const struct range_table {
     utfint first;
     utfint last;
     int step;
 } range_table;
 
-typedef struct conv_table {
+typedef const struct conv_table {
     utfint first;
     utfint last;
     int step;
     int offset;
 } conv_table;
 
-typedef struct nfc_table {
-    utfint cp;
+typedef const struct nfc_table {
+    utfint key;
     int reason;
     unsigned int data1;
     unsigned int data2;
@@ -462,6 +487,8 @@ typedef struct nfc_table {
 typedef enum ud_Reason {
     REASON_MUST_CONVERT_1,
     REASON_MUST_CONVERT_2,
+    REASON_MAYBE_CONVERT_1,
+    REASON_MAYBE_CONVERT_2,
     REASON_STARTER_CAN_COMBINE,
     REASON_COMBINING_MARK,
     REASON_JAMO_VOWEL,
@@ -469,21 +496,15 @@ typedef enum ud_Reason {
     REASON_MAX
 } ud_Reason;
 
-typedef struct canon_cls_table {
-    utfint first;
-    utfint last;
-    int canon_cls;
-} canon_cls_table;
-
-typedef struct combine_table {
-    utfint hash;
+typedef const struct combine_table {
+    utfint key;
     utfint cp1;
     utfint cp2;
     utfint dest;
 } combine_table;
 
-typedef struct decompose_table {
-    utfint cp;
+typedef const struct decompose_table {
+    utfint key;
     utfint to1;
     utfint to2;
     int canon_cls2;
@@ -495,7 +516,7 @@ typedef struct decompose_table {
 #define HANGUL_LV 4
 #define HANGUL_LVT 5
 
-typedef struct type_table {
+typedef const struct type_table {
     utfint first;
     utfint last;
     int type;
@@ -513,43 +534,43 @@ do
         write_ranges(name, r)
     end
 
-    io.input "UCD/DerivedCoreProperties.txt"
+    input "UCD/DerivedCoreProperties.txt"
     ranges("alpha", "Alphabetic")
 
-    io.input "UCD/DerivedCoreProperties.txt"
+    input "UCD/DerivedCoreProperties.txt"
     ranges("lower", "Lowercase")
 
-    io.input "UCD/DerivedCoreProperties.txt"
+    input "UCD/DerivedCoreProperties.txt"
     ranges("upper", "Uppercase")
 
-    io.input "UCD/PropList.txt"
+    input "UCD/PropList.txt"
     ranges("xdigit", "Hex_Digit")
 
-    io.input "UCD/PropList.txt"
+    input "UCD/PropList.txt"
     ranges("space", "White_Space")
 
-    io.input "UCD/DerivedCoreProperties.txt"
+    input "UCD/DerivedCoreProperties.txt"
     ranges("unprintable", "Default_Ignorable_Code_Point")
 
-    io.input "UCD/DerivedCoreProperties.txt"
+    input "UCD/DerivedCoreProperties.txt"
     ranges("graph", "Grapheme_Base")
 
-    io.input "UCD/DerivedCoreProperties.txt"
+    input "UCD/DerivedCoreProperties.txt"
     ranges("compose", "Grapheme_Extend")
 
-    io.input "UCD/emoji/emoji-data.txt"
+    input "UCD/emoji/emoji-data.txt"
     ranges("pictographic", "Extended_Pictographic")
 
-    io.input "UCD/auxiliary/GraphemeBreakProperty.txt"
-    ranges("cntrl", "Control")
-    io.input "UCD/auxiliary/GraphemeBreakProperty.txt"
+    input "UCD/auxiliary/GraphemeBreakProperty.txt"
+    ranges("gb_control", "Control")
+    input "UCD/auxiliary/GraphemeBreakProperty.txt"
     ranges("spacing_mark", "SpacingMark")
 end
 
 do
-    io.input "UCD/PropList.txt"
+    input "UCD/PropList.txt"
     local prepend = parse_PropList("Prepended_Concatenation_Mark")
-    io.input "UCD/IndicSyllabicCategory.txt"
+    input "UCD/IndicSyllabicCategory.txt"
     local indic = parse_PropList({ Consonant_Preceding_Repha = true, Consonant_Prefixed = true })
     for _, cp in ipairs(indic) do
         table.insert(prepend, cp)
@@ -559,11 +580,11 @@ do
 end
 
 do
-    io.input "UCD/DerivedCoreProperties.txt"
+    input "UCD/DerivedCoreProperties.txt"
     local linker = parse_PropList("InCB; Linker")
-    io.input "UCD/DerivedCoreProperties.txt"
+    input "UCD/DerivedCoreProperties.txt"
     local consonant = parse_PropList("InCB; Consonant")
-    io.input "UCD/DerivedCoreProperties.txt"
+    input "UCD/DerivedCoreProperties.txt"
     local extend = parse_PropList("InCB; Extend")
     local indic_type = {}
     for _, cp in ipairs(consonant) do table.insert(indic_type, { cp = cp, offset = 'INDIC_CONSONANT' }) end
@@ -574,7 +595,7 @@ do
 end
 
 do
-    io.input "UCD/UnicodeData.txt"
+    input "UCD/UnicodeData.txt"
     local ucd = parse_UnicodeData()
     local function set(s)
         local hasht = {}
@@ -594,9 +615,11 @@ do
             end
         end
     end
+    local cntrl = "Cc Cf"
     local digit = "Nd"
     local alnum_extend = "Nd Nl No"
     local punct = "Sk Sc Sm Pc Pd Ps Pe Pi Pf Po"
+    write_ranges("cntrl", get_ranges(ucd, set(cntrl)))
     write_ranges("digit", get_ranges(ucd, set(digit)))
     write_ranges("alnum_extend", get_ranges(ucd, set(alnum_extend)))
     write_ranges("punct", get_ranges(ucd, set(punct)))
@@ -606,7 +629,7 @@ do
 end
 
 do
-    io.input "UCD/CaseFolding.txt"
+    input "UCD/CaseFolding.txt"
     local mapping = parse_CaseFolding()
     write_convtable("tofold", get_ranges(mapping, function(data)
         data.offset = data.mapping - data.cp
@@ -615,26 +638,26 @@ do
 end
 
 do
-    io.input "UCD/EastAsianWidth.txt"
+    input "UCD/EastAsianWidth.txt"
     local wide, ambi = parse_EastAsianWidth()
     write_ranges("doublewidth", get_ranges(wide))
     write_ranges("ambiwidth", get_ranges(ambi))
 end
 
 do
-    io.input "UCD/HangulSyllableType.txt"
+    input "UCD/HangulSyllableType.txt"
     write_type_table("hangul", (get_ranges(parse_HangulSyllableType())))
 end
 
 do
-    io.input "UCD/UnicodeData.txt"
+    input "UCD/UnicodeData.txt"
     local ucd = parse_UnicodeData()
 
     -- Write out table of all combining marks
     write_canon_cls_table("nfc_combining", ucd)
 
     -- Find all primary composites which we may need to consider during NFC normalization
-    io.input "UCD/DerivedNormalizationProps.txt"
+    input "UCD/DerivedNormalizationProps.txt"
     local excluded = {}
     for _, cp in ipairs(parse_NormalizationProps('Full_Composition_Exclusion')) do
         excluded[cp] = true
@@ -650,19 +673,26 @@ do
     write_combine_table("nfc_composite", composite)
     write_decompose_table("nfc_decompose", composite, ucd)
 
-    io.write("UD_STATIC struct nfc_table nfc_quickcheck_table[] = {\n")
+    io.write("UD_STATIC nfc_table nfc_quickcheck_table[] = {\n")
 
-    io.input "UCD/DerivedNormalizationProps.txt"
-    for _, cp in ipairs(parse_NormalizationProps('NFC_QC', ucd)) do
+    input "UCD/DerivedNormalizationProps.txt"
+    local qc_list, qc_values = parse_NormalizationProps('NFC_QC')
+    local check = row_checker("nfc_quickcheck")
+    for _, cp in ipairs(qc_list) do
         local data = get_ucd(cp, ucd)
+        check(data.cp, data.cp)
         local decomp = data.decomposition
         if decomp then
+            -- NFC_QC=M characters are NFC on their own, so they need their own
+            -- reason instead of being confused with the NFC_QC=N ones.
+            local value = qc_values[cp] == 'M' and "MAYBE" or "MUST"
             if #decomp == 1 then
                 local decomp_data = get_ucd(decomp[1], ucd)
-                io.write(("    { 0x%X, REASON_MUST_CONVERT_1, 0x%X, %d },\n"):format(data.cp, decomp[1],
+                io.write(("    { 0x%X, REASON_%s_CONVERT_1, 0x%X, %d },\n"):format(data.cp, value, decomp[1],
                     decomp_data.canon_cls))
             else
-                io.write(("    { 0x%X, REASON_MUST_CONVERT_2, 0x%X, 0x%X },\n"):format(data.cp, decomp[1], decomp[2]))
+                io.write(("    { 0x%X, REASON_%s_CONVERT_2, 0x%X, 0x%X },\n"):format(data.cp, value, decomp[1],
+                    decomp[2]))
             end
         elseif data.canon_cls ~= 0 then
             io.write(("    { 0x%X, REASON_COMBINING_MARK, 0, 0 },\n"):format(data.cp))
