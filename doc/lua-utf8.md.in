@@ -1,0 +1,269 @@
+<!-- Source of lua-utf8.html. CMake fills in the version, doc/lua-utf8.lua
+     replaces each line {{name}} by the section of README.md with this name. -->
+
+# lua-utf8 in OneLuaPro
+
+`lua-utf8` works with text in UTF-8, the encoding in which one character takes one to four bytes. The functions of Lua's module `string` count bytes and only know the letters of ASCII. The functions here count characters and know all letters of Unicode @UNICODE_VERSION@. OneLuaPro contains version @LUTF8_VERSION@ of [luautf8](https://github.com/starwing/luautf8), with later corrections from its repository.
+
+```lua
+local utf8 = require "lua-utf8"
+
+print(#"Größe", utf8.len("Größe"))           --> 7    5
+print(utf8.upper("Messgerät"))               --> MESSGERÄT
+print(utf8.sub("Messgerät", 6, 8))           --> erä
+print(utf8.match("Größe: 12", "(%a+): (%d+)"))   --> Größe    12
+```
+
+The name `utf8` for the variable hides the small module `utf8` of Lua itself. Nothing is lost, because `lua-utf8` contains all of its functions, too. The examples on this page use this variable.
+
+## Examples
+
+Write a table with columns of the same width. `string.format` counts bytes and shifts the columns, `utf8.width()` returns the columns that a text takes on the screen:
+
+```lua
+local utf8 = require "lua-utf8"
+
+local function pad(text, columns)
+   return text .. (" "):rep(columns - utf8.width(text))
+end
+
+for _, row in ipairs { { "Länge", 12 }, { "Größe", 7 }, { "温度", 21 } } do
+   print(pad(row[1], 10) .. row[2])
+end
+```
+
+Shorten a text to a given number of columns:
+
+```lua
+local utf8 = require "lua-utf8"
+
+local function shorten(text, columns)
+   if utf8.width(text) <= columns then
+      return text
+   end
+   return text:sub(1, (utf8.widthlimit(text, columns - 1))) .. "…"
+end
+
+print(shorten("Temperaturfühler Kühlung", 15))   --> Temperaturfühl…
+```
+
+Compare names that come from different sources. `ä` can be one character or an `a` with a combining mark, and upper and lower case can differ:
+
+```lua
+local utf8 = require "lua-utf8"
+
+local function same(a, b)
+   return utf8.ncasecmp(utf8.normalize_nfc(a), utf8.normalize_nfc(b)) == 0
+end
+
+print(same("Gerät", "GERA\u{308}T"))         --> true
+```
+
+Check text from a file before working with it. Old Windows programs often do not write UTF-8:
+
+```lua
+local utf8 = require "lua-utf8"
+
+local text = "Gr\xF6\xDFe"                   -- "Größe" in Windows-1252
+if not utf8.isvalid(text) then
+   print("not UTF-8, byte " .. utf8.invalidoffset(text))   --> not UTF-8, byte 3
+   text = utf8.clean(text, "?")
+end
+print(text)                                  --> Gr?e
+```
+
+## Characters and bytes
+
+Most functions count characters, some count bytes. A position from one group must not be used in the other:
+
+| Positions are | Functions |
+|:--------------|:----------|
+| characters | `byte`, `find`, `gmatch`, `gsub`, `insert`, `match`, `remove`, `sub`, and the result of `widthindex` |
+| bytes, as in `string` | `charpos`, `codepoint`, `codes`, `grapheme_indices`, `invalidoffset`, `len`, `next`, `offset`, `width`, `widthlimit`, and the range of `widthindex` |
+
+`utf8.offset(s, n)` returns the byte position of character `n`, and `utf8.len(s, 1, i)` the number of the character that starts at byte `i`.
+
+## Points to note
+
+- Invalid UTF-8 is an error in most functions, but not in all, and not every function looks at the whole text. Check text from an unknown source with [utf8.isvalid](#utf8.isvalid) or repair it with [utf8.clean](#utf8.clean).
+- A character position is found by counting from the start of the text. In a loop over a long text, use `utf8.codes()` or `utf8.gmatch()` instead of `utf8.sub(s, i, i)`.
+- What a reader sees as one character can consist of several, for example `e` with a combining accent or a family emoji. [utf8.grapheme_indices](#utf8.grapheme_indices) finds the borders.
+- Upper and lower case follow fixed rules for single characters. `utf8.upper("Straße")` returns `STRAßE`, and there are no special rules for a language.
+- Text files from Windows can start with the invisible character U+FEFF, the byte order mark. `text:gsub("^\u{FEFF}", "")` removes it.
+- `%d` also matches digits of other scripts, which `tonumber()` does not understand. Use `[0-9]` for numbers.
+- `string.format`, `string.rep`, `string.pack` and `string.unpack` have no counterpart here. Use the functions of `string`.
+
+# Functions known from string
+
+These functions correspond to those of [string](https://www.lua.org/manual/5.5/manual.html#6.5) with the same name. Only the differences are described here.
+
+### `utf8.byte(s [, i [, j [, lax]]]) --> codepoint, ...`
+
+Returns the code points of the characters `i` to `j`, not their bytes. The default for `i` is 1 and for `j` is `i`. If `lax` is true, surrogates and values above U+10FFFF are returned instead of raising an error.
+
+```lua
+utf8.byte("äöü", 2)              -- 246
+utf8.byte("äöü", 1, -1)          -- 228, 246, 252
+```
+
+### `utf8.char(...) --> string`
+
+Returns a string with the characters of the given code points, from 0 to 0x7FFFFFFF. Values above 0x10FFFF are not valid Unicode.
+
+```lua
+utf8.char(0x20AC, 0x1F600)       -- "€😀"
+```
+
+### `utf8.find(s, pattern [, init [, plain]]) --> first, last, captures`
+
+Searches for a pattern. `init` and the results are character positions. See [Patterns](#patterns).
+
+```lua
+utf8.find("größer", "ß")         -- 4, 4
+```
+
+### `utf8.gmatch(s, pattern [, init]) --> iterator`
+
+Returns an iterator over all matches of the pattern, starting at character `init`.
+
+### `utf8.gsub(s, pattern, repl [, n]) --> result, count`
+
+Replaces the matches of the pattern, at most `n`. `repl` can be a string, a table or a function.
+
+```lua
+utf8.gsub("äöü", "[äö]", { ["ä"] = "ae", ["ö"] = "oe" })   -- "aeoeü", 2
+```
+
+### `utf8.lower(s) --> result`
+
+Returns the text in lower case. If `s` is a number, it is taken as a code point, and the result is a code point.
+
+### `utf8.match(s, pattern [, init]) --> captures`
+
+Returns the captures of the first match, or the whole match if the pattern has no captures. `init` is a character position.
+
+### `utf8.reverse(s [, lax]) --> result`
+
+Reverses the order of the characters. Combining marks stay behind their character. If `lax` is true, each code point is moved on its own, and invalid UTF-8 is no error.
+
+### `utf8.sub(s, i [, j]) --> result`
+
+Returns the characters `i` to `j`. Negative positions count from the end.
+
+```lua
+utf8.sub("Messgerät", -3)        -- "rät"
+```
+
+### `utf8.upper(s) --> result`
+
+Returns the text in upper case. If `s` is a number, it is taken as a code point, and the result is a code point.
+
+## Patterns
+
+Patterns are written as in `string`, but one item stands for one character. Ranges such as `[α-ω]` work, too. The classes follow Unicode:
+
+- `%a` matches the letters of all scripts, `%l` and `%u` those in lower and upper case.
+- `%d` matches decimal digits of all scripts.
+- `%s` also matches the no-break space U+00A0.
+- `%t` is an additional class for combining marks such as U+0301, `%T` matches everything else.
+
+Position captures `()` return character positions.
+
+# Functions known from Lua's utf8
+
+These functions work as in the module [utf8](https://www.lua.org/manual/5.5/manual.html#6.6) of Lua @LUA_VERSION_SHORT@. Positions are byte positions.
+
+### `utf8.codepoint(s [, i [, j [, lax]]]) --> codepoint, ...`
+
+Returns the code points of all characters that start between byte `i` and `j`. The default for `i` is 1 and for `j` is `i`.
+
+### `utf8.codes(s [, lax]) --> iterator`
+
+Iterates over all characters. Invalid UTF-8 raises an error.
+
+```lua
+for position, codepoint in utf8.codes("äb") do
+   print(position, codepoint)    --> 1    228, then 3    98
+end
+```
+
+### `utf8.len(s [, i [, j [, lax]]]) --> count`
+
+Returns the number of characters that start between byte `i` and `j`. The default for `i` is 1 and for `j` is -1. For invalid UTF-8 it returns `nil` and the position of the first invalid byte. If `lax` is true, invalid bytes are counted instead, which Lua's own function does not do.
+
+```lua
+utf8.len("äöü")                  -- 3
+utf8.len("a\xFFb")               -- nil, 2
+```
+
+### `utf8.offset(s, n [, i]) --> first, last`
+
+Returns the byte positions at which character `n` starts and ends, counted from byte `i`. A negative `n` counts from the end. If there is no such character, it returns `nil`.
+
+```lua
+utf8.offset("äöü", 3)            -- 5, 6
+```
+
+### `utf8.charpattern`
+
+This is a string, not a function. As a pattern for the functions of `string` it matches one character. The functions of this module do not accept it, use `"."` there.
+
+```lua
+for character in string.gmatch("äöü", utf8.charpattern) do
+   print(character)
+end
+```
+
+# Iteration and positions
+
+{{utf8.charpos}}
+
+{{utf8.next}}
+
+{{utf8.grapheme_indices}}
+
+# Editing
+
+{{utf8.insert}}
+
+{{utf8.remove}}
+
+{{utf8.escape}}
+
+# Case
+
+{{utf8.title}}
+
+{{utf8.ncasecmp}}
+
+# Width on the screen
+
+The width is counted in columns of a window with a fixed-width font. Characters of East Asian scripts and most emoji take two columns, combining marks none. The functions add up single characters, so an emoji that consists of several characters is counted too wide.
+
+{{utf8.width}}
+
+{{utf8.widthindex}}
+
+{{utf8.widthlimit}}
+
+# Checking and normalizing
+
+{{utf8.isvalid}}
+
+{{utf8.invalidoffset}}
+
+{{utf8.clean}}
+
+{{utf8.isnfc}}
+
+{{utf8.normalize_nfc}}
+
+# Version
+
+### `utf8.version`
+
+The version of the module as a string, `"@LUTF8_VERSION@"`.
+
+# Credits and license
+
+luautf8 was written by Xavier Wang, with large contributions by Alex Dowad. The module is covered by the MIT license. Its tables are made from the [Unicode Character Database](https://www.unicode.org/reports/tr44/).
